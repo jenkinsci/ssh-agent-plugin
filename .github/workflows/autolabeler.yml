@@ -1,0 +1,18 @@
+name: Label pull requests for release notes
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+permissions:
+  contents: read
+jobs:
+  autolabeler:
+    # Release notes and the continuous delivery decision to release depend on
+    # the labels of merged pull requests. Only label in the jenkinsci organization.
+    if: ${{ github.repository_owner == 'jenkinsci' }}
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      # Uses the autolabeler rules of the release drafter configuration. This job
+      # does not check out or run code of the pull request.
+      - uses: release-drafter/release-drafter/autolabeler@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
