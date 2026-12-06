@@ -27,18 +27,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Scanner;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.core.IsIterableContaining.hasItem;
 import static org.hamcrest.core.IsNull.notNullValue;
 import static org.hamcrest.core.IsNull.nullValue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -153,9 +153,11 @@ class SSHAgentStepWorkflowTest extends SSHAgentBase {
      *
      * 1. The Job is executed successfully
      * 2. SSH_AUTH_SOCK is available before and after Jenkins was restarted
-     * 3. SSH_AUTH_SOCK has different values before and after Jenkins was restarted
+     * 3. SSH_AUTH_SOCK has the same value before and after Jenkins was restarted
      *
-     * It verifies that {@link SSHAgentStepExecution#onResume()} method is invoked and a new SSH Agent is launched after Jenkins is restarted.
+     * The ssh-agent is a separate process that keeps running while Jenkins is restarted, and the
+     * environment of the step, including the socket, is restored with the execution, so the block
+     * continues to use the same agent.
      *
      * @throws Exception
      */
@@ -202,26 +204,88 @@ class SSHAgentStepWorkflowTest extends SSHAgentBase {
 
                 // The socket path layout is an ssh-agent implementation detail and varies by platform
                 // (for example macOS uses ~/.ssh/agent/s.<id>.agent.<id> rather than /tmp/ssh-XXXX/agent.<pid>),
-                // so match on the log label and capture whatever socket path follows.
-                Pattern pattern = Pattern.compile("(?:SSH Agent (?:before|after) restart )\\S+");
-                Scanner sc = new Scanner(b.getLogFile());
-                List<String> socketFile = new ArrayList<>();
-                while (sc.hasNextLine()) {
-                    String match = sc.findInLine(pattern);
-                    if (match != null) {
-                        socketFile.add(match);
-                    } else {
-                        sc.nextLine();
-                    }
-                }
-                sc.close();
-
-                assertEquals(2, socketFile.size(), socketFile.toString());
-                assertNotEquals(socketFile.get(0), socketFile.get(1));
+                // so capture whatever follows the label, and compare only the paths.
+                List<String> sockets = socketPathsInLog(b);
+                assertEquals(2, sockets.size(), sockets.toString());
+                assertEquals(sockets.get(0), sockets.get(1));
+                // the agent that was started before the restart is stopped at the end of the block
+                assertThat(JenkinsRule.getLog(b), containsString("[ssh-agent] Stopped."));
                 stopMockSSHServer();
             }
         );
 
+    }
+
+    /**
+     * The paths that the build printed after the labels "SSH Agent before restart" and
+     * "SSH Agent after restart", in the order of the log. Only whole lines count, so that the
+     * command that a shell script echoes with {@code set -x} is not counted twice.
+     */
+    private static List<String> socketPathsInLog(WorkflowRun b) throws IOException {
+        Matcher matcher = Pattern.compile("^SSH Agent (?:before|after) restart (\\S+)$", Pattern.MULTILINE)
+                .matcher(JenkinsRule.getLog(b));
+        List<String> sockets = new ArrayList<>();
+        while (matcher.find()) {
+            sockets.add(matcher.group(1));
+        }
+        return sockets;
+    }
+
+    /**
+     * A script that was started before Jenkins was restarted keeps using the same ssh-agent after
+     * the restart. The ssh-agent is a separate process, so it is not stopped with Jenkins, and the
+     * block gets the same SSH_AUTH_SOCK back, so the ssh command that runs after the restart still
+     * finds the key.
+     */
+    @Issue("JENKINS-29810")
+    @Test
+    void runningScriptKeepsUsingTheAgentAfterRestart() throws Throwable {
+        assumeFalse(Functions.isWindows());
+        Path restarted = Files.createTempDirectory("sshagent-restart").resolve("restarted");
+        story.then(j -> {
+                startMockSSHServer();
+
+                SSHUserPrivateKey key = new BasicSSHUserPrivateKey(CredentialsScope.GLOBAL, CREDENTIAL_ID, "cloudbees",
+                        new BasicSSHUserPrivateKey.DirectEntryPrivateKeySource(getPrivateKey()), "cloudbees", "test");
+                SystemCredentialsProvider.getInstance().getCredentials().add(key);
+                SystemCredentialsProvider.getInstance().save();
+
+                WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "runningScriptKeepsUsingTheAgentAfterRestart");
+                p.setDefinition(new CpsFlowDefinition(""
+                        + "node {\n"
+                        + "  sshagent (credentials: ['" + CREDENTIAL_ID + "']) {\n"
+                        + "    sh '''\n"
+                        + "      echo \"SSH Agent before restart $SSH_AUTH_SOCK\"\n"
+                        + "      ssh-add -l\n"
+                        + "      echo 'script waits for the restart'\n"
+                        + "      while [ ! -e '" + restarted + "' ]; do sleep 1; done\n"
+                        + "      echo \"SSH Agent after restart $SSH_AUTH_SOCK\"\n"
+                        + "      ssh-add -l\n"
+                        + "      ssh -o StrictHostKeyChecking=no -p " + getAssignedPort() + " -v -l cloudbees " + SSH_SERVER_HOST + "\n"
+                        + "    '''\n"
+                        + "  }\n"
+                        + "}\n", true));
+                WorkflowRun b = p.scheduleBuild2(0).waitForStart();
+                j.waitForMessage("script waits for the restart", b);
+            }
+        );
+        story.then(j -> {
+                WorkflowJob p = j.jenkins.getItemByFullName("runningScriptKeepsUsingTheAgentAfterRestart", WorkflowJob.class);
+                WorkflowRun b = p.getBuildByNumber(1);
+
+                // lets the script that was started before the restart continue
+                Files.createFile(restarted);
+
+                j.assertBuildStatusSuccess(j.waitForCompletion(b));
+
+                List<String> sockets = socketPathsInLog(b);
+                assertEquals(2, sockets.size(), sockets.toString());
+                assertEquals(sockets.get(0), sockets.get(1));
+                // the agent that was started before the restart is stopped at the end of the block
+                assertThat(JenkinsRule.getLog(b), containsString("[ssh-agent] Stopped."));
+                stopMockSSHServer();
+            }
+        );
     }
 
     /**
