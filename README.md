@@ -73,6 +73,27 @@ And then your build will have those credentials available, e.g.
 
 ![](docs/images/Screen_Shot_2012-10-26_at_11.54.21.png)
 
+# Troubleshooting
+
+## Defunct `ssh-agent` processes in containers
+
+The plugin stops the agent with `ssh-agent -k` at the end of the block. The `ssh-agent` daemon detaches from the process that started it, so its parent becomes the first process (PID 1) of the container. If that process does not wait for orphaned children, the stopped `ssh-agent` stays in the process table as a defunct (zombie) process until the container exits. The original report (JENKINS-55256) ran the Swarm client JVM as PID 1. Any other orphaned child process ends up the same way, so the problem is not limited to `ssh-agent`.
+
+Run the agent container with an init process that reaps them:
+
+* Docker: `docker run --init`, or `init: true` in Docker Compose
+* Kubernetes: `shareProcessNamespace: true` in the pod spec
+
+With a PID 1 that does not reap, `ps` shows the stopped agent like this:
+
+```
+PID   PPID  STAT COMMAND
+    1     0 S    sleep 120
+   27     1 Z    [ssh-agent]
+```
+
+With `docker run --init` the same sequence leaves no defunct process.
+
 # Version History
 
 For new versions, see [GitHub releases](https://github.com/jenkinsci/ssh-agent-plugin/releases).
